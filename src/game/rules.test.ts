@@ -24,6 +24,12 @@ import {
   getUnlockedAvatars,
   isAvatarSelectable,
 } from './avatars';
+import {
+  MAX_RECONNECT_DELAY_MS,
+  buildApiUrl,
+  computeReconnectDelayMs,
+  resolveBackendEndpoints,
+} from '../utils/serverConfig';
 
 test('word bank has at least 500 unique pairs across all 11 categories and 4 difficulties', () => {
   const stats = getWordBankStats();
@@ -249,4 +255,100 @@ test('emblem collection has >= 30 selectable badges across all 7 categories plus
 
   assert.equal(isAvatarSelectable(DEFAULT_AVATAR_ID), true);
   assert.equal(getAvatarById('nonexistent-id').id, DEFAULT_AVATAR_ID);
+});
+
+test('resolveBackendEndpoints handles VITE_WS_URL, VITE_API_URL, Vercel fallback, malformed env, and local dev', () => {
+  // Explicit Render WebSocket URL (with trailing slash) derives matching API origin
+  const render = resolveBackendEndpoints(
+    { VITE_WS_URL: 'wss://imposterguess.onrender.com/' },
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(render.wsUrl, 'wss://imposterguess.onrender.com/ws');
+  assert.equal(render.apiBaseUrl, 'https://imposterguess.onrender.com');
+  assert.equal(render.isExternal, true);
+  assert.equal(render.usedProductionFallback, false);
+  assert.equal(render.configError, null);
+  assert.equal(
+    buildApiUrl('/api/room/ABCDE/preview', render.apiBaseUrl),
+    'https://imposterguess.onrender.com/api/room/ABCDE/preview',
+  );
+
+  // Explicit VITE_WS_URL and VITE_API_URL are respected independently
+  const separate = resolveBackendEndpoints(
+    {
+      VITE_WS_URL: 'wss://ws.example.com/ws',
+      VITE_API_URL: 'https://api.example.com/',
+    },
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(separate.wsUrl, 'wss://ws.example.com/ws');
+  assert.equal(separate.apiBaseUrl, 'https://api.example.com');
+  assert.equal(separate.usedProductionFallback, false);
+  assert.equal(separate.configError, null);
+
+  // Upgrades insecure ws:// on https:// pages to prevent mixed-content failures
+  const upgraded = resolveBackendEndpoints(
+    { VITE_WS_URL: 'ws://imposterguess.onrender.com/ws' },
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(upgraded.wsUrl, 'wss://imposterguess.onrender.com/ws');
+  assert.equal(upgraded.apiBaseUrl, 'https://imposterguess.onrender.com');
+
+  // Derives ws URL from VITE_API_URL fallback
+  const fromApi = resolveBackendEndpoints(
+    { VITE_API_URL: 'https://imposterguess.onrender.com' },
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(fromApi.wsUrl, 'wss://imposterguess.onrender.com/ws');
+  assert.equal(fromApi.apiBaseUrl, 'https://imposterguess.onrender.com');
+
+  // Vercel without env vars safely falls back to the standalone Render backend (never vercel.app/ws)
+  const vercelFallback = resolveBackendEndpoints(
+    {},
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(vercelFallback.wsUrl, 'wss://imposterguess.onrender.com/ws');
+  assert.equal(vercelFallback.apiBaseUrl, 'https://imposterguess.onrender.com');
+  assert.equal(vercelFallback.isExternal, true);
+  assert.equal(vercelFallback.usedProductionFallback, true);
+  assert.equal(vercelFallback.configError, null);
+
+  // Malformed VITE_WS_URL fails fast with clear error instead of falling back to Vercel
+  const badWs = resolveBackendEndpoints(
+    { VITE_WS_URL: 'http://[::1' },
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(badWs.wsUrl, null);
+  assert.ok(badWs.configError?.includes('VITE_WS_URL'));
+
+  // Malformed VITE_API_URL fails fast with clear error
+  const badApi = resolveBackendEndpoints(
+    { VITE_API_URL: 'https://[::1' },
+    { protocol: 'https:', host: 'imposterguess.vercel.app', hostname: 'imposterguess.vercel.app' },
+  );
+  assert.equal(badApi.wsUrl, null);
+  assert.ok(badApi.configError?.includes('VITE_API_URL'));
+
+  // Local dev uses same-origin ws://
+  const local = resolveBackendEndpoints(
+    {},
+    { protocol: 'http:', host: 'localhost:3000', hostname: 'localhost' },
+  );
+  assert.equal(local.wsUrl, 'ws://localhost:3000/ws');
+  assert.equal(local.apiBaseUrl, '');
+  assert.equal(local.isExternal, false);
+  assert.equal(local.usedProductionFallback, false);
+  assert.equal(local.configError, null);
+});
+
+test('computeReconnectDelayMs uses exponential backoff capped at MAX_RECONNECT_DELAY_MS', () => {
+  const d1 = computeReconnectDelayMs(1, 0.5);
+  const d2 = computeReconnectDelayMs(2, 0.5);
+  const d3 = computeReconnectDelayMs(3, 0.5);
+  const d8 = computeReconnectDelayMs(8, 1);
+
+  assert.ok(d1 >= 800 && d1 <= 1300, `Expected d1 ~1s, got ${d1}`);
+  assert.ok(d2 > d1, `Expected exponential growth: d2=${d2} > d1=${d1}`);
+  assert.ok(d3 > d2, `Expected exponential growth: d3=${d3} > d2=${d2}`);
+  assert.ok(d8 <= MAX_RECONNECT_DELAY_MS, `Expected capped delay <= ${MAX_RECONNECT_DELAY_MS}, got ${d8}`);
 });

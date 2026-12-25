@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, Plus, Users, AlertCircle, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Plus, Users, AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { getAvatarById, getUnlockedAvatars } from '../game/avatars';
+import { buildApiUrl } from '../utils/serverConfig';
+import type { ConnectionStatus } from '../hooks/useGameSocket';
 import {
   ALL_CATEGORIES,
   ALL_DIFFICULTIES,
@@ -29,6 +31,9 @@ interface RoomSetupScreenProps {
   onOpenEmblems: () => void;
   joining: boolean;
   error: string | null;
+  connectionStatus: ConnectionStatus;
+  connectionError: string | null;
+  onRetryConnect: () => void;
   onClearError: () => void;
   onBack: () => void;
   onCreateRoom: (username: string, avatarId: string, settings: Partial<RoomSettings>) => void;
@@ -45,6 +50,9 @@ export function RoomSetupScreen({
   onOpenEmblems,
   joining,
   error,
+  connectionStatus,
+  connectionError,
+  onRetryConnect,
   onClearError,
   onBack,
   onCreateRoom,
@@ -74,7 +82,7 @@ export function RoomSetupScreen({
       return;
     }
     let cancelled = false;
-    fetch(`/api/room/${encodeURIComponent(roomCode)}/preview`)
+    fetch(buildApiUrl(`/api/room/${encodeURIComponent(roomCode)}/preview`))
       .then((res) => (res.ok ? res.json() : null))
       .then((data: RoomPreview | null) => {
         if (!cancelled && data) setPreview(data);
@@ -394,6 +402,26 @@ export function RoomSetupScreen({
                   />
                   <span>Give caught imposter one final chance to guess the group word (+2 steal)</span>
                 </label>
+              </div>
+            )}
+
+            {(connectionStatus === 'reconnecting' || connectionStatus === 'disconnected') && connectionError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-950/40 border border-amber-500/35 text-xs sm:text-sm text-amber-100"
+              >
+                <span className="flex items-start gap-2.5 flex-1 min-w-[200px]">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" aria-hidden="true" />
+                  <span>{connectionError}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onRetryConnect}
+                  className="h-8 px-3 rounded-lg border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
               </div>
             )}
 

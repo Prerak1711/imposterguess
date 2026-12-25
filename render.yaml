@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: imposterguess-backend
+    runtime: node
+    buildCommand: bun install --frozen-lockfile && bun run build
+    startCommand: bun run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ALLOWED_ORIGINS
+        value: https://imposterguess.vercel.app,https://*.vercel.app

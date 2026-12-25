@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { useGameSocket } from './hooks/useGameSocket';
 import { getWordBankStats } from './game/words';
 import { sound } from './utils/sound';
@@ -189,6 +189,28 @@ export default function App() {
           }}
         />
 
+        {(game.status === 'reconnecting' || game.status === 'disconnected') && game.connectionError && (
+          <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4">
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-950/45 border border-amber-500/35 text-sm text-amber-100"
+            >
+              <span className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" aria-hidden="true" />
+                <span>{game.connectionError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={game.retryConnect}
+                className="h-8 px-3 rounded-lg border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-100 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {game.error && room.phase !== 'clue' && (
           <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4">
             <div
@@ -312,6 +334,9 @@ export default function App() {
         onOpenEmblems={() => handleOpenEmblems('setup')}
         joining={game.joining}
         error={game.error}
+        connectionStatus={game.status}
+        connectionError={game.connectionError}
+        onRetryConnect={game.retryConnect}
         onClearError={game.clearError}
         onBack={() => {
           game.clearError();

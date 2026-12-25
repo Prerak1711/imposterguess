@@ -7,6 +7,11 @@ import type {
   RoomSettings,
   ServerToClientMessage,
 } from '../game/types';
+import {
+  MAX_RECONNECT_ATTEMPTS,
+  computeReconnectDelayMs,
+  getBackendEndpoints,
+} from '../utils/serverConfig';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
@@ -19,6 +24,7 @@ interface SessionRef {
 
 const SESSION_KEY = 'gtwi_active_session';
 const PROFILE_KEY = 'gtwi_profile_id';
+const MAX_QUEUED_MESSAGES = 20;
 
 function readStoredSession(): SessionRef | null {
   try {
@@ -69,25 +75,37 @@ function saveStoredProfileId(id: string): void {
   }
 }
 
-function getWsUrl(): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
-}
-
 export function useGameSocket() {
   const wsRef = useRef<WebSocket | null>(null);
+  const connectingRef = useRef(false);
+  const warnedFallbackRef = useRef(false);
   const reconnectTimerRef = useRef<number | null>(null);
+  const attemptRef = useRef(0);
   const queueRef = useRef<ClientToServerMessage[]>([]);
   const mountedRef = useRef(true);
   const sessionRef = useRef<SessionRef | null>(readStoredSession());
+  const endpointsRef = useRef(getBackendEndpoints());
 
-  const [status, setStatus] = useState<ConnectionStatus>('connecting');
+  const [status, setStatus] = useState<ConnectionStatus>(() =>
+    endpointsRef.current.configError ? 'disconnected' : 'connecting',
+  );
+  const [connectionError, setConnectionError] = useState<string | null>(
+    () => endpointsRef.current.configError,
+  );
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [room, setRoom] = useState<PublicRoomState | null>(null);
   const [privateState, setPrivateState] = useState<PrivatePlayerState | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [joining, setJoining] = useState(false);
+
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
 
   const flushQueue = useCallback((ws: WebSocket) => {
     while (queueRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
@@ -100,28 +118,119 @@ export function useGameSocket() {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
-    } else {
+    } else if (queueRef.current.length < MAX_QUEUED_MESSAGES && !endpointsRef.current.configError) {
       queueRef.current.push(msg);
     }
   }, []);
 
   const clearError = useCallback(() => setError(null), []);
 
+  const scheduleReconnect = useCallback(
+    (connectFn: () => void) => {
+      if (!mountedRef.current || endpointsRef.current.configError) return;
+
+      const nextAttempt = attemptRef.current + 1;
+      if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
+        console.error(
+          `[GTWI WS] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached. Stopping automatic retries.`,
+        );
+        setStatus('disconnected');
+        setJoining(false);
+        setReconnectAttempt(MAX_RECONNECT_ATTEMPTS);
+        setConnectionError(
+          'Unable to reach the game server after multiple attempts. The server may be waking up or offline — please try reconnecting.',
+        );
+        return;
+      }
+
+      attemptRef.current = nextAttempt;
+      setReconnectAttempt(nextAttempt);
+      const delayMs = computeReconnectDelayMs(nextAttempt);
+      const delaySec = Math.max(1, Math.round(delayMs / 1000));
+      console.warn(
+        `[GTWI WS] Scheduling reconnect attempt ${nextAttempt}/${MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms`,
+      );
+      setStatus('reconnecting');
+      setConnectionError(
+        `Connection lost. Reconnecting in ${delaySec}s (attempt ${nextAttempt} of ${MAX_RECONNECT_ATTEMPTS})...`,
+      );
+
+      clearReconnectTimer();
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        connectFn();
+      }, delayMs);
+    },
+    [clearReconnectTimer],
+  );
+
   const connect = useCallback(() => {
     if (!mountedRef.current) return;
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+
+    const endpoints = getBackendEndpoints();
+    endpointsRef.current = endpoints;
+    if (endpoints.configError || !endpoints.wsUrl) {
+      console.error(
+        '[GTWI WS] Invalid backend configuration:',
+        endpoints.configError ?? 'Missing WebSocket URL.',
+      );
+      clearReconnectTimer();
+      connectingRef.current = false;
+      setStatus('disconnected');
+      setJoining(false);
+      setConnectionError(endpoints.configError ?? 'WebSocket endpoint is not configured.');
       return;
     }
 
-    const ws = new WebSocket(getWsUrl());
+    if (endpoints.usedProductionFallback && !warnedFallbackRef.current) {
+      warnedFallbackRef.current = true;
+      console.warn(
+        `[GTWI WS] VITE_WS_URL is not set; using production fallback ${endpoints.wsUrl} (API: ${endpoints.apiBaseUrl}).`,
+      );
+    }
+
+    if (
+      connectingRef.current ||
+      (wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING))
+    ) {
+      return;
+    }
+
+    const targetWsUrl = endpoints.wsUrl;
+    clearReconnectTimer();
+    connectingRef.current = true;
+    setStatus(attemptRef.current > 0 ? 'reconnecting' : 'connecting');
+    console.info('[GTWI WS] Connecting', {
+      wsUrl: targetWsUrl,
+      apiBaseUrl: endpoints.apiBaseUrl || '(same-origin)',
+      attempt: attemptRef.current,
+    });
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(targetWsUrl);
+    } catch (err) {
+      connectingRef.current = false;
+      console.error('[GTWI WS] Failed to initialize WebSocket:', err);
+      scheduleReconnect(connect);
+      return;
+    }
+
     wsRef.current = ws;
 
     ws.onopen = () => {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || wsRef.current !== ws) {
         ws.close();
         return;
       }
+      connectingRef.current = false;
+      attemptRef.current = 0;
+      setReconnectAttempt(0);
       setStatus('connected');
+      setConnectionError(null);
+      console.info('[GTWI WS] Connected to', targetWsUrl);
 
       // Attempt automatic seat reconnection if this tab had an active session
       if (sessionRef.current) {
@@ -146,7 +255,13 @@ export function useGameSocket() {
         return;
       }
 
-      if (msg.type === 'joined' && msg.room && msg.privateState && msg.sessionToken && msg.playerId) {
+      if (
+        msg.type === 'joined' &&
+        msg.room &&
+        msg.privateState &&
+        msg.sessionToken &&
+        msg.playerId
+      ) {
         const nextSession: SessionRef = {
           roomCode: msg.room.code,
           sessionToken: msg.sessionToken,
@@ -183,39 +298,99 @@ export function useGameSocket() {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (!mountedRef.current) return;
+      // Ignore stale close events from superseded sockets
+      if (wsRef.current !== ws) return;
       wsRef.current = null;
-      setStatus('reconnecting');
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
+      connectingRef.current = false;
+
+      // Do not retry on intentional unmount or explicit policy rejection (403 origin / 1008)
+      if (event.code === 1008) {
+        console.error('[GTWI WS] Connection rejected by server policy:', {
+          code: event.code,
+          reason: event.reason || 'policy rejection',
+        });
+        setStatus('disconnected');
+        setJoining(false);
+        setConnectionError('Connection rejected by the game server.');
+        return;
       }
-      reconnectTimerRef.current = window.setTimeout(() => {
-        connect();
-      }, 1500);
+
+      console.warn('[GTWI WS] Disconnected:', {
+        code: event.code,
+        reason: event.reason || 'none',
+        wasClean: event.wasClean,
+      });
+      scheduleReconnect(connect);
     };
 
     ws.onerror = () => {
-      // onclose handles reconnect
+      if (!mountedRef.current || wsRef.current !== ws) return;
+      console.error('[GTWI WS] WebSocket error on', targetWsUrl);
+      // onclose handles backoff reconnection cleanly
+      if (attemptRef.current === 0) {
+        setConnectionError('Connecting to the game server failed. Retrying...');
+      }
     };
-  }, [flushQueue]);
+  }, [clearReconnectTimer, flushQueue, scheduleReconnect]);
+
+  const retryConnect = useCallback(() => {
+    clearReconnectTimer();
+    attemptRef.current = 0;
+    connectingRef.current = false;
+    setReconnectAttempt(0);
+    setConnectionError(null);
+    if (wsRef.current) {
+      const old = wsRef.current;
+      wsRef.current = null;
+      try {
+        old.close();
+      } catch {
+        // ignore
+      }
+    }
+    connect();
+  }, [clearReconnectTimer, connect]);
 
   useEffect(() => {
     mountedRef.current = true;
     connect();
+
+    const handleOnline = () => {
+      if (
+        !connectingRef.current &&
+        (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)
+      ) {
+        console.info('[GTWI WS] Browser back online — retrying connection');
+        retryConnect();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+
     return () => {
       mountedRef.current = false;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-      }
-      wsRef.current?.close();
+      connectingRef.current = false;
+      window.removeEventListener('online', handleOnline);
+      clearReconnectTimer();
+      const current = wsRef.current;
+      wsRef.current = null;
+      current?.close();
     };
-  }, [connect]);
+  }, [clearReconnectTimer, connect, retryConnect]);
 
   // Actions
   const createRoom = useCallback(
     (username: string, avatarId: string, settings?: Partial<RoomSettings>) => {
       setError(null);
+      if (endpointsRef.current.configError) {
+        setError(endpointsRef.current.configError);
+        return;
+      }
+      if (status === 'disconnected') {
+        setError('Not connected to the game server. Click Retry Connection and try again.');
+        return;
+      }
       setJoining(true);
       send({
         type: 'create_room',
@@ -225,12 +400,20 @@ export function useGameSocket() {
         settings,
       });
     },
-    [send],
+    [send, status],
   );
 
   const joinRoom = useCallback(
     (roomCode: string, username: string, avatarId: string) => {
       setError(null);
+      if (endpointsRef.current.configError) {
+        setError(endpointsRef.current.configError);
+        return;
+      }
+      if (status === 'disconnected') {
+        setError('Not connected to the game server. Click Retry Connection and try again.');
+        return;
+      }
       setJoining(true);
       send({
         type: 'join_room',
@@ -240,7 +423,7 @@ export function useGameSocket() {
         profileId: readStoredProfileId(),
       });
     },
-    [send],
+    [send, status],
   );
 
   const leaveRoom = useCallback(() => {
@@ -297,6 +480,13 @@ export function useGameSocket() {
 
   return {
     status,
+    connectionError,
+    isConfigError: Boolean(endpointsRef.current.configError),
+    reconnectAttempt,
+    maxReconnectAttempts: MAX_RECONNECT_ATTEMPTS,
+    retryConnect,
+    wsUrl: endpointsRef.current.wsUrl,
+    apiBaseUrl: endpointsRef.current.apiBaseUrl,
     room,
     privateState,
     leaderboard,
